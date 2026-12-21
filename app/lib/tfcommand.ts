@@ -107,42 +107,28 @@ export abstract class TfCommand<TArguments extends CoreArguments, TResult> {
 							}
 						});
 					})
-					.then(() => {
-						// Set the cached service url
-						return this.commandArgs.serviceUrl.val(true).then(serviceUrl => {
-							if (!serviceUrl && !process.env["TFX_BYPASS_CACHE"] && common.EXEC_PATH.join("") !== "login") {
-								let diskCache = new DiskCache("tfx");
-								return diskCache.itemExists("cache", "connection").then(isConnection => {
-									let connectionUrlPromise: Promise<string>;
-									if (!isConnection) {
-										connectionUrlPromise = Promise.resolve<string>(null);
-									} else {
-										connectionUrlPromise = diskCache.getItem("cache", "connection");
-									}
-									return connectionUrlPromise.then(url => {
-										if (url) {
-											this.commandArgs.serviceUrl.setValue(url);
-										}
-									});
-								});
-							} else {
-								return Promise.resolve<void>(null);
-							}
-						});
-					})
-					.then(() => {
-						let apiPromise = Promise.resolve<any>(null);
-						if (this.serverCommand) {
-							apiPromise = this.getWebApi().then(_ => {});
-						}
-						return apiPromise.then(() => {
-							return this.run.bind(this, this.exec.bind(this));
-						});
-					});
+					.then(() => this.initializeConnection())
+					.then(() => this.run.bind(this, this.exec.bind(this)));
 				}
 			});
 		});
 		return this.initialized;
+	}
+
+	protected async initializeConnection(): Promise<void> {
+		const serviceUrl = await this.commandArgs.serviceUrl.val(true);
+		if (!serviceUrl && !process.env["TFX_BYPASS_CACHE"] && common.EXEC_PATH.join("") !== "login") {
+			const diskCache = new DiskCache("tfx");
+			if (await diskCache.itemExists("cache", "connection")) {
+				const url = await diskCache.getItem("cache", "connection");
+				if (url) {
+					this.commandArgs.serviceUrl.setValue(url);
+				}
+			}
+		}
+		if (this.serverCommand) {
+			await this.getWebApi();
+		}
 	}
 
 	private getGroupedArgs(): { [key: string]: string[] } {
@@ -412,6 +398,9 @@ export abstract class TfCommand<TArguments extends CoreArguments, TResult> {
 			this.commandArgs.password.val(true),
 		]).then(values => {
 			const [authType, token, username, password] = values;
+			if (authType?.toLowerCase() === "oidc") {
+				throw new Error("OIDC authentication is only supported by 'tfx extension publish' and does not require login.");
+			}
 			if (username && password) {
 				return getBasicHandler(username, password);
 			} else {
@@ -509,8 +498,9 @@ export abstract class TfCommand<TArguments extends CoreArguments, TResult> {
 					let argObj = <args.Argument<any>>this.commandArgs[arg];
 					if (!argObj.hasDefaultValue) {
 						let pr = argObj.val().then(value => {
-							// don't cache these 5 options.
-							if (["username", "password", "save", "token", "help"].indexOf(arg) < 0) {
+							// OIDC is only valid for publish, but saved options are shared by the command group.
+							if (["username", "password", "save", "token", "help"].indexOf(arg) < 0 &&
+								!(arg === "authType" && typeof value === "string" && value.toLowerCase() === "oidc")) {
 								_.set(newToCache, cacheKey + "." + arg, value);
 							}
 						});

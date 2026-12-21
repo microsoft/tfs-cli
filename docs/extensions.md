@@ -106,11 +106,30 @@ In addition to all of the `extension create` options, the following options are 
 tfx extension publish --publisher mypublisher --manifest-js myextension.config.js --env mode=development --share-with myaccount
 ```
 
+### Trusted Publishing from GitHub Actions
+
+Configure a Trusted Publishing policy on your [Marketplace publisher](https://marketplace.visualstudio.com/manage/publishers)
+that authorizes your GitHub repository and workflow. Grant the publishing job `id-token: write`, then run:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+
+steps:
+  # Build or download the VSIX before publishing.
+  - run: npx tfx-cli extension publish --vsix ./artifacts/extension.vsix --auth-type oidc
+```
+
+OIDC is available only for `extension publish` against the public Visual Studio Marketplace. It does not
+require `tfx login`, cannot be combined with `--token`, `--username`, or `--password`, and does not fall
+back to a PAT if authentication fails.
+
 ### Tips
 
 1. By default, `publish` first packages the extension using the same mechanism as `tfx extension create`. All options available for `create` are available for `publish`.
 2. If an Extension with the same ID already exists publisher, the command will attempt to update the extension.
-3. When you run the `publish` command, you will be prompted for a Personal Access Token to authenticate to the Marketplace. For more information about obtaining a Personal Access Token, see [Publish from the command line](https://docs.microsoft.com/azure/devops/extend/publish/command-line?view=vsts).
+3. By default, `publish` uses a Personal Access Token to authenticate to the Marketplace. For more information about obtaining a Personal Access Token, see [Publish from the command line](https://docs.microsoft.com/azure/devops/extend/publish/command-line?view=vsts).
 
 
 
