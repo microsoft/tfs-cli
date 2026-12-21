@@ -6,6 +6,8 @@ import extBase = require("./default");
 import publishUtils = require("./_lib/publish");
 import trace = require("../../lib/trace");
 import { GalleryApi } from "azure-devops-node-api/GalleryApi";
+import { getBasicHandler } from "azure-devops-node-api/WebApi";
+import { getMarketplaceOidcCredential, marketplaceUrl } from "./_lib/oidc";
 
 export function getCommand(args: string[]): TfCommand<extBase.ExtensionArguments, ExtensionPublishResult> {
 	return new ExtensionPublish(args);
@@ -61,17 +63,38 @@ export class ExtensionPublish extends extBase.ExtensionBase<ExtensionPublishResu
 
 	protected setCommandArgs(): void {
 		super.setCommandArgs();
+		this.commandArgs.authType.description = "Method of authentication ('pat', 'basic', or 'oidc' for GitHub Actions Trusted Publishing).";
 		this.registerCommandArgument(
 			"serviceUrl",
 			"Market URL",
 			"URL to the VSS Marketplace.",
 			args.StringArgument,
-			extBase.ExtensionBase.getMarketplaceUrl,
+			async () => ((await this.usesOidc()) ? [marketplaceUrl] : extBase.ExtensionBase.getMarketplaceUrl()),
 		);
 	}
 
+	private async usesOidc(): Promise<boolean> {
+		return (await this.commandArgs.authType.val(true))?.toLowerCase() === "oidc";
+	}
+
+	protected async initializeConnection(): Promise<void> {
+		if (!(await this.usesOidc())) {
+			return super.initializeConnection();
+		}
+
+		const { token, username, password, serviceUrl } = this.commandArgs;
+		if ([token, username, password].some(arg => !arg.hasDefaultValue)) {
+			throw new Error("--auth-type oidc cannot be combined with --token, --username, or --password.");
+		}
+		const url = await serviceUrl.val(true);
+		if (url !== marketplaceUrl && url !== `${marketplaceUrl}/`) {
+			throw new Error(`--auth-type oidc requires the public Marketplace URL (${marketplaceUrl}).`);
+		}
+	}
+
 	public async exec(): Promise<ExtensionPublishResult> {
-		const galleryApi = await this.getGalleryApi();
+		const oidc = await this.usesOidc();
+		let galleryApi = oidc ? undefined : await this.getGalleryApi();
 		let result = <ExtensionPublishResult>{};
 
 		const publishSettings = await this.getPublishSettings();
@@ -86,7 +109,14 @@ export class ExtensionPublish extends extBase.ExtensionBase<ExtensionPublishResu
 			result.packaged = createdExtension.path;
 			publishSettings.vsixPath = createdExtension.path;
 		}
-		const packagePublisher = new publishUtils.PackagePublisher(publishSettings, galleryApi);
+		let extInfo: publishUtils.CoreExtInfo;
+		if (oidc) {
+			extInfo = await publishUtils.GalleryBase.getExtInfo(publishSettings);
+			const credential = await getMarketplaceOidcCredential(extInfo.publisher);
+			// Gallery accepts the exchanged credential in the same form as a PAT, not as the GitHub ID token.
+			galleryApi = new GalleryApi(marketplaceUrl, [getBasicHandler("OAuth", credential)], { allowRedirects: false });
+		}
+		const packagePublisher = new publishUtils.PackagePublisher(publishSettings, galleryApi, extInfo);
 		const publishedExtension = await packagePublisher.publish();
 		result.published = true;
 		if (publishSettings.shareWith && publishSettings.shareWith.length >= 0) {

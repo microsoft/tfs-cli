@@ -3,6 +3,9 @@ import { stripColors } from 'colors';
 import path = require('path');
 import fs = require('fs');
 import os = require('os');
+import { GalleryApi } from 'azure-devops-node-api/GalleryApi';
+import { ExtensionPublish } from '../app/exec/extension/publish';
+import common = require('../app/lib/common');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const AdmZip = require('adm-zip');
 import { execAsyncWithLogging } from './test-utils/debug-exec';
@@ -31,6 +34,150 @@ function removeDirectoryRecursive(folderPath: string): void {
     });
     fs.rmdirSync(folderPath);
 }
+
+describe('Extension publish authentication', function() {
+    let tempDir: string;
+    let vsixPath: string;
+
+    before(() => {
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tfx-publish-auth-'));
+        vsixPath = path.join(tempDir, 'extension.vsix');
+        const zip = new AdmZip();
+        zip.addFile('extension.vsixmanifest', Buffer.from(
+            '<PackageManifest><Metadata><Identity Id="my-extension" Publisher="test-publisher" Version="1.0.0" /></Metadata></PackageManifest>'
+        ));
+        zip.writeZip(vsixPath);
+    });
+
+    after(() => {
+        fs.unlinkSync(vsixPath);
+        fs.rmdirSync(tempDir);
+    });
+
+    async function withPublishMocks(test: () => Promise<void>): Promise<void> {
+        const env = process.env;
+        const fetch = globalThis.fetch;
+        const execPath = common.EXEC_PATH;
+        const noPrompt = common.NO_PROMPT;
+        const { getExtension, createExtension, updateExtension } = GalleryApi.prototype;
+        try {
+            process.env = {
+                ...env,
+                ACTIONS_ID_TOKEN_REQUEST_URL: 'https://runner.example/id-token?existing=1',
+                ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'runner-token',
+            };
+            common.EXEC_PATH = ['extension', 'publish'];
+            globalThis.fetch = () => Promise.reject(new Error('Unexpected token request'));
+            GalleryApi.prototype.getExtension = () => Promise.reject(new Error('Unexpected Gallery lookup'));
+            GalleryApi.prototype.createExtension = () => Promise.reject(new Error('Unexpected Gallery create'));
+            GalleryApi.prototype.updateExtension = () => Promise.reject(new Error('Unexpected Gallery update'));
+            await test();
+        } finally {
+            process.env = env;
+            globalThis.fetch = fetch;
+            common.EXEC_PATH = execPath;
+            common.NO_PROMPT = noPrompt;
+            GalleryApi.prototype.getExtension = getExtension;
+            GalleryApi.prototype.createExtension = createExtension;
+            GalleryApi.prototype.updateExtension = updateExtension;
+        }
+    }
+
+    function publishCommand(...authArgs: string[]): ExtensionPublish {
+        return new ExtensionPublish(['--vsix', vsixPath, '--no-prompt', '--no-wait-validation', ...authArgs]);
+    }
+
+    function expectRejection(action: Promise<unknown>, message: RegExp): Promise<void> {
+        return action.then(
+            () => assert.fail(`Expected rejection matching ${message}`),
+            (err: Error) => assert(message.test(err.message), err.message)
+        );
+    }
+
+    for (const [mode, operation] of [['oidc', 'create'], ['oidc', 'update'], ['pat', 'update']]) {
+        it(`publishes using the ${mode} credential with the existing Gallery ${operation} path`, async () => {
+            await withPublishMocks(async () => {
+                const requests: { url: string; init: RequestInit }[] = [];
+                globalThis.fetch = async (input, init) => {
+                    requests.push({ url: String(input), init });
+                    return new Response(JSON.stringify(requests.length === 1 ? { value: 'workflow-id' } : { credential: 'marketplace-session' }));
+                };
+                let uploaded = false;
+                GalleryApi.prototype.getExtension = async () => operation === 'update' || uploaded ? { versions: [] } : null;
+                const upload = async function(this: GalleryApi, _headers: unknown, stream: NodeJS.ReadableStream) {
+                    await new Promise<void>((resolve, reject) => stream.on('error', reject).on('end', resolve).resume());
+                    const options: { headers: Record<string, string> } = { headers: {} };
+                    this.rest.client.handlers[0].prepareRequest(options);
+                    const credential = mode === 'oidc' ? 'marketplace-session' : 'test-pat';
+                    assert.strictEqual(options.headers.Authorization, `Basic ${Buffer.from(`OAuth:${credential}`).toString('base64')}`);
+                    uploaded = true;
+                    return { versions: [] };
+                };
+                if (operation === 'create') {
+                    GalleryApi.prototype.createExtension = upload;
+                } else {
+                    GalleryApi.prototype.updateExtension = async function(headers, stream, publisher, extensionId) {
+                        assert.strictEqual(publisher, 'test-publisher');
+                        assert.strictEqual(extensionId, 'my-extension');
+                        return upload.call(this, headers, stream);
+                    };
+                }
+
+                const cmd = mode === 'oidc'
+                    ? publishCommand('--auth-type', 'oidc')
+                    : publishCommand('--token', 'test-pat', '--service-url', 'https://marketplace.visualstudio.com');
+                await cmd.ensureInitialized();
+                assert.strictEqual((await cmd.exec()).published, true);
+                assert.strictEqual(uploaded, true);
+
+                if (mode === 'pat') {
+                    assert.deepStrictEqual(requests, []);
+                    return;
+                }
+                assert.strictEqual(requests.length, 2);
+                assert.strictEqual(requests[0].url, 'https://runner.example/id-token?existing=1&audience=marketplace.visualstudio.com');
+                assert.strictEqual(new Headers(requests[0].init.headers).get('Authorization'), 'Bearer runner-token');
+                assert.strictEqual(requests[1].url, 'https://marketplace.visualstudio.com/_apis/gallery/token?api-version=7.2-preview.1');
+                assert.strictEqual(requests[1].init.method, 'POST');
+                assert.strictEqual(new Headers(requests[1].init.headers).get('Authorization'), 'FederatedToken workflow-id');
+                assert.deepStrictEqual(JSON.parse(String(requests[1].init.body)), { publisherName: 'test-publisher' });
+                assert(requests.every(({ init }) => init.redirect === 'error'));
+            });
+        });
+    }
+
+    it('rejects explicit credentials and non-Marketplace service URLs before requesting a token', async () => {
+        await withPublishMocks(async () => {
+            await expectRejection(publishCommand('--auth-type', 'oidc', '-t', 'test-pat').ensureInitialized(), /cannot be combined/);
+            await expectRejection(
+                publishCommand('--auth-type', 'oidc', '--service-url', 'https://marketplace.visualstudio.com.example').ensureInitialized(),
+                /requires the public Marketplace URL/
+            );
+        });
+    });
+
+    it('reports missing runner credentials without prompting for a PAT', async () => {
+        await withPublishMocks(async () => {
+            delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+            const cmd = publishCommand('--auth-type', 'oidc');
+            await cmd.ensureInitialized();
+            await expectRejection(cmd.exec(), /id-token: write/);
+        });
+    });
+
+    it('fails closed and does not print the response body when Marketplace rejects the exchange', async () => {
+        await withPublishMocks(async () => {
+            globalThis.fetch = async url => String(url).startsWith('https://runner.example/')
+                ? new Response(JSON.stringify({ value: 'workflow-id' }))
+                : new Response('sensitive response content', { status: 403 });
+            const cmd = publishCommand('--auth-type', 'oidc');
+            await cmd.ensureInitialized();
+            await expectRejection(cmd.exec(),
+                /^Marketplace OIDC token exchange.*\(HTTP 403\)\.$/
+            );
+        });
+    });
+});
 
 describe('Extension Commands - Local Tests', function() {
     this.timeout(30000);
